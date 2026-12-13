@@ -162,9 +162,12 @@ impl Environment {
         self
     }
 
-    /// Add a key which should be parsed as a list when collecting [`Value`]s from the environment.
-    /// Once `list_separator` is set, the type for string is [`Vec<String>`].
-    /// To switch the default type back to type Strings you need to provide the keys which should be [`Vec<String>`] using this function.
+    /// Select a key to parse as a list of strings when collecting [`Value`]s from the environment.
+    ///
+    /// With [`try_parsing`](Self::try_parsing) enabled and a
+    /// [`list_separator`](Self::list_separator) configured, an explicitly selected key is split
+    /// before scalar inference. A single value such as `42` therefore becomes a one-element
+    /// list, not an integer. Other keys continue to use scalar inference without list splitting.
     pub fn with_list_parse_key(mut self, key: &str) -> Self {
         let keys = self.list_parse_keys.get_or_insert_with(Vec::new);
         keys.push(key.into());
@@ -304,31 +307,32 @@ impl Source for Environment {
             }
 
             let value = if self.try_parsing {
-                // convert to lowercase because bool parsing expects all lowercase
-                if let Ok(parsed) = value.to_lowercase().parse::<bool>() {
+                let list_separator = self.list_separator.as_deref();
+                let explicit_list = self
+                    .list_parse_keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.contains(&key));
+                let split_list = |separator: &str| {
+                    ValueKind::Array(
+                        value
+                            .split(separator)
+                            .map(|s| Value::new(Some(&uri), s.to_owned()))
+                            .collect(),
+                    )
+                };
+
+                if let Some(separator) = list_separator.filter(|_| explicit_list) {
+                    split_list(separator)
+                } else if let Ok(parsed) = value.to_lowercase().parse::<bool>() {
                     ValueKind::Boolean(parsed)
                 } else if let Ok(parsed) = value.parse::<i64>() {
                     ValueKind::I64(parsed)
                 } else if let Ok(parsed) = value.parse::<f64>() {
                     ValueKind::Float(parsed)
-                } else if let Some(separator) = &self.list_separator {
-                    if let Some(keys) = &self.list_parse_keys {
-                        if keys.contains(&key) {
-                            let v: Vec<Value> = value
-                                .split(separator)
-                                .map(|s| Value::new(Some(&uri), ValueKind::String(s.to_owned())))
-                                .collect();
-                            ValueKind::Array(v)
-                        } else {
-                            ValueKind::String(value)
-                        }
-                    } else {
-                        let v: Vec<Value> = value
-                            .split(separator)
-                            .map(|s| Value::new(Some(&uri), ValueKind::String(s.to_owned())))
-                            .collect();
-                        ValueKind::Array(v)
-                    }
+                } else if let Some(separator) =
+                    list_separator.filter(|_| self.list_parse_keys.is_none())
+                {
+                    split_list(separator)
                 } else {
                     ValueKind::String(value)
                 }
@@ -351,5 +355,53 @@ impl Source for Environment {
         }?;
 
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    #[test]
+    fn explicitly_selected_list_keys_take_precedence_over_scalar_inference() {
+        for input in ["0042", "3.5", "TRUE", "42,3.5,TRUE"] {
+            let env = Environment::with_prefix("APP")
+                .list_separator(",")
+                .with_list_parse_key("items")
+                .try_parsing(true)
+                .source(Some(
+                    [
+                        ("APP_ITEMS".into(), input.into()),
+                        ("APP_COUNT".into(), "42".into()),
+                        ("APP_NAME".into(), "hello,world".into()),
+                    ]
+                    .into(),
+                ));
+            let config = Config::builder().add_source(env).build().unwrap();
+            assert_eq!(
+                config.get::<Vec<String>>("items").unwrap(),
+                input.split(',').map(str::to_owned).collect::<Vec<_>>()
+            );
+            assert_eq!(config.get_int("count").unwrap(), 42);
+            assert_eq!(config.get_string("name").unwrap(), "hello,world");
+        }
+    }
+
+    #[test]
+    fn implicit_list_parsing_preserves_scalar_inference() {
+        let env = Environment::default()
+            .list_separator(",")
+            .try_parsing(true)
+            .source(Some(
+                [
+                    ("ITEMS".into(), "1,2".into()),
+                    ("COUNT".into(), "42".into()),
+                ]
+                .into(),
+            ));
+        let values = env.collect().unwrap();
+        assert!(matches!(&values["count"].kind, ValueKind::I64(42)));
+        assert!(matches!(&values["items"].kind, ValueKind::Array(items) if items.len() == 2));
     }
 }
