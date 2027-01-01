@@ -165,6 +165,7 @@ impl Environment {
     /// Add a key which should be parsed as a list when collecting [`Value`]s from the environment.
     /// Once `list_separator` is set, the type for string is [`Vec<String>`].
     /// To switch the default type back to type Strings you need to provide the keys which should be [`Vec<String>`] using this function.
+    /// Explicitly listed keys are split even when their value looks like a number or boolean.
     pub fn with_list_parse_key(mut self, key: &str) -> Self {
         let keys = self.list_parse_keys.get_or_insert_with(Vec::new);
         keys.push(key.into());
@@ -303,14 +304,27 @@ impl Source for Environment {
                     .join(".");
             }
 
+            let parse_scalar = || {
+                if self.list_separator.is_some()
+                    && self
+                        .list_parse_keys
+                        .as_ref()
+                        .is_some_and(|keys| keys.contains(&key))
+                {
+                    return None;
+                }
+                // Convert to lowercase because bool parsing expects all lowercase.
+                value
+                    .to_lowercase()
+                    .parse::<bool>()
+                    .ok()
+                    .map(ValueKind::Boolean)
+                    .or_else(|| value.parse::<i64>().ok().map(ValueKind::I64))
+                    .or_else(|| value.parse::<f64>().ok().map(ValueKind::Float))
+            };
             let value = if self.try_parsing {
-                // convert to lowercase because bool parsing expects all lowercase
-                if let Ok(parsed) = value.to_lowercase().parse::<bool>() {
-                    ValueKind::Boolean(parsed)
-                } else if let Ok(parsed) = value.parse::<i64>() {
-                    ValueKind::I64(parsed)
-                } else if let Ok(parsed) = value.parse::<f64>() {
-                    ValueKind::Float(parsed)
+                if let Some(parsed) = parse_scalar() {
+                    parsed
                 } else if let Some(separator) = &self.list_separator {
                     if let Some(keys) = &self.list_parse_keys {
                         if keys.contains(&key) {
